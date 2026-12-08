@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,8 +21,19 @@ from .const import COORDINATOR, DOMAIN, MIN_SCAN_INTERVAL_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
 
-# Retryable HTTP status codes
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+# Home Assistant schedules a coordinator's next refresh from the loop time
+# truncated to whole seconds, so a timer can fire up to a second early. Pad
+# every delay reported for a block so the retry lands after the block ends,
+# instead of being skipped by the client and pushed back a full interval.
+# (Upstream #558.)
+RATE_LIMIT_MARGIN_SECONDS = 2
+
+# Retryable HTTP status codes, retried inside the poll with a short backoff.
+# 429 is NOT in here: the ariston library (0.19.21+) already sleeps out the
+# block window and retries once, and a 429 that still reaches us is reported
+# as a paced UpdateFailed (see rate_limit_retry_after) instead of being
+# slept on again inside the poll.
+RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 # Authentication failures must trigger a reauth flow instead of retrying.
 AUTH_ERROR_STATUS_CODES = {401, 403}
 AUTH_ERROR_MESSAGES = ("invalid token", "login failed")
@@ -56,6 +69,47 @@ def is_auth_error(error: ConnectionException) -> bool:
         return True
     message = str(error).lower()
     return any(fragment in message for fragment in AUTH_ERROR_MESSAGES)
+
+
+def pad_block_delay(retry_after: float) -> float:
+    """Return retry_after rounded up, plus a margin for timer rounding."""
+    return math.ceil(retry_after) + RATE_LIMIT_MARGIN_SECONDS
+
+
+def _find_rate_limit(error: BaseException | None) -> ConnectionException | None:
+    """Return the Ariston 429 in error or its cause chain, if any.
+
+    The client wraps a 429 raised during login in an empty
+    ConnectionException, so the status is only on error.__cause__.
+    (Upstream #558.)
+    """
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ConnectionException) and error.args[:1] == (429,):
+            return error
+        error = error.__cause__
+    return None
+
+
+def rate_limit_retry_after(error: BaseException, api: Any = None) -> float | None:
+    """Return seconds to wait if error is an Ariston 429, else None.
+
+    The delay comes from a retry_after attribute on the exception when the
+    client provides one (ariston >= 0.19.21), otherwise from the client's own
+    block deadline (AristonAPI._blocked_until), which it sets from the block
+    duration in the 429 body. 0 means rate limited with no known duration.
+    (Upstream #558, adapted: the fork reads the deadline from the device's
+    API instance when available, else from the Ariston client passed in.)
+    """
+    if (rate_limit := _find_rate_limit(error)) is None:
+        return None
+    if (retry_after := getattr(rate_limit, "retry_after", None)) is not None:
+        return max(0.0, float(retry_after))
+    blocked_until = getattr(api, "_blocked_until", None)
+    if isinstance(blocked_until, (int, float)):
+        return max(0.0, blocked_until - time.time())
+    return 0.0
 
 
 @dataclass
@@ -95,11 +149,37 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         self.device = device
         self.coordinator_name = coordinator_name
         self._async_device_update = self._async_update_with_retry(async_update_state)
-        self._rate_limit_delay = 0
-        self._max_rate_limit_delay = 300  # 5 minutes max delay
         self.pending_writes: dict[str, PendingWrite] = {}
         self.rated_power_w: int | None = None
         self._last_settings_refresh: datetime | None = None
+        self._in_first_refresh = False
+
+    async def async_config_entry_first_refresh(self) -> None:
+        """First refresh during setup; marks it for the 429 delay rule."""
+        self._in_first_refresh = True
+        try:
+            await super().async_config_entry_first_refresh()
+        finally:
+            self._in_first_refresh = False
+
+    def _paced_rate_limit_delay(self, retry_after: float) -> float | None:
+        """Return the retry_after to report for a 429, or None for the default.
+
+        On the config entry's first refresh, Home Assistant would otherwise
+        retry setup after its own short back-off, so any known delay is passed
+        on. Every other refresh only ever slows down: a block whose padded
+        delay is not longer than the scan interval keeps the normal schedule.
+        (Upstream #558.)
+        """
+        if not retry_after:
+            return None
+        delay = pad_block_delay(retry_after)
+        if self._in_first_refresh:
+            return delay
+        # Compare the padded delay: a block as long as the interval would
+        # otherwise leave the retry to the normal timer, which can fire early.
+        interval = self.update_interval.total_seconds() if self.update_interval else 0
+        return delay if delay > interval else None
 
     async def _async_update_and_verify(self) -> None:
         """Poll the device, refresh settings and verify pending writes.
@@ -200,8 +280,6 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
             for attempt in range(MAX_RETRIES + 1):
                 try:
                     await async_update_state()
-                    # Success - reset rate limit delay on successful request
-                    self._rate_limit_delay = 0
                     return
                 except ConnectionException as err:
                     last_exception = err
@@ -214,40 +292,43 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                             f"Authentication failed: {err}"
                         ) from err
 
+                    # Rate limit (429): never retry inside the poll. The
+                    # ariston library already slept out the block window and
+                    # retried once; a 429 that still reaches us means the
+                    # block is still active. Report it as a paced
+                    # UpdateFailed so Home Assistant schedules the next poll
+                    # after the block, without a traceback on every poll.
+                    # (Upstream #558.)
+                    api = getattr(self.device, "api", None)
+                    if (retry_after := rate_limit_retry_after(err, api)) is not None:
+                        delay = self._paced_rate_limit_delay(retry_after)
+                        _LOGGER.warning(
+                            "Rate limited by Ariston API (429); "
+                            "next poll in %s seconds",
+                            delay if delay is not None else "the usual interval",
+                        )
+                        raise UpdateFailed(
+                            "Ariston cloud is rate limiting requests (HTTP 429)",
+                            retry_after=delay,
+                        ) from err
+
                     status_code = err.args[0] if err.args else None
 
                     if status_code in RETRYABLE_STATUS_CODES:
-                        if status_code == 429:
-                            # Rate limited - exponential backoff with longer delays
-                            self._rate_limit_delay = min(
-                                self._rate_limit_delay * 2
-                                if self._rate_limit_delay
-                                else 60,
-                                self._max_rate_limit_delay,
-                            )
-                            delay = self._rate_limit_delay
-                            _LOGGER.warning(
-                                "Rate limited by Ariston API (429), backing off for %d seconds (attempt %d/%d)",
-                                delay,
-                                attempt + 1,
-                                MAX_RETRIES + 1,
-                            )
-                        else:
-                            # Server errors - shorter exponential backoff
-                            delay = min(BASE_RETRY_DELAY * (2**attempt), 60)
-                            _LOGGER.warning(
-                                "Ariston API server error (%s), retrying in %d seconds (attempt %d/%d)",
-                                status_code,
-                                delay,
-                                attempt + 1,
-                                MAX_RETRIES + 1,
-                            )
+                        # Server errors - shorter exponential backoff
+                        delay = min(BASE_RETRY_DELAY * (2**attempt), 60)
+                        _LOGGER.warning(
+                            "Ariston API server error (%s), retrying in %d seconds (attempt %d/%d)",
+                            status_code,
+                            delay,
+                            attempt + 1,
+                            MAX_RETRIES + 1,
+                        )
 
                         if attempt < MAX_RETRIES:
                             await asyncio.sleep(delay)
                             continue
                     # Non-retryable error or max retries exceeded
-                    self._rate_limit_delay = 0
                     raise UpdateFailed(
                         f"Error communicating with Ariston API: {err}"
                     ) from err
@@ -262,20 +343,17 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                         delay = min(BASE_RETRY_DELAY * (2**attempt), 60)
                         await asyncio.sleep(delay)
                         continue
-                    self._rate_limit_delay = 0
                     raise UpdateFailed(
                         f"Timeout communicating with Ariston API: {err}"
                     ) from err
                 except Exception as err:
                     # Unexpected errors - don't retry
-                    self._rate_limit_delay = 0
                     _LOGGER.exception("Unexpected error communicating with Ariston API")
                     raise UpdateFailed(
                         f"Unexpected error communicating with Ariston API: {err}"
                     ) from err
 
             # All retries exhausted
-            self._rate_limit_delay = 0
             raise UpdateFailed(
                 f"Max retries exceeded communicating with Ariston API: {last_exception}"
             ) from last_exception

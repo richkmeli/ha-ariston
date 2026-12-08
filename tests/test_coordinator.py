@@ -84,25 +84,27 @@ async def test_coordinator_clamps_too_short_interval(mock_hass, mock_device):
     assert coordinator.update_interval.total_seconds() == MIN_SCAN_INTERVAL_SECONDS
 
 
-async def test_coordinator_rate_limit_backoff(coordinator, mock_device):
-    """Test exponential backoff on rate limit (429)."""
+async def test_coordinator_rate_limit_is_not_retried(coordinator, mock_device):
+    """A 429 is reported once as a paced failure, never retried in the poll.
+
+    The ariston library already slept out the block window and retried once
+    before raising, so another retry loop here would only stack delays.
+    """
     call_count = 0
 
     async def mock_update_rate_limited():
         nonlocal call_count
         call_count += 1
-        if call_count <= 2:
-            raise ConnectionException(429)
+        raise ConnectionException(429)
 
     coordinator.update_method = coordinator._async_update_with_retry(
         mock_update_rate_limited
     )
 
-    # Should succeed on third attempt
     await coordinator.async_refresh()
 
-    assert call_count == 3
-    assert coordinator._rate_limit_delay == 0  # Reset on success
+    assert call_count == 1
+    assert coordinator.last_update_success is False
 
 
 async def test_coordinator_server_error_retry(coordinator, mock_device):

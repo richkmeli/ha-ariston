@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-08
+
+### Changed
+
+- Updated the `ariston` library to 0.19.25. The library now sleeps out a 429 block window and retries once, carries the remaining block delay on `ConnectionException.retry_after`, and records the block deadline in `AristonAPI._blocked_until`. It also fixes the permanent Boost mode (0.19.19). No integration code uses the library's new Nuos Split web-app (R2) or hybrid menu-discovery APIs, and no symbols used by the fork were renamed or removed.
+
+### Fixed
+
+- **Ariston 429 rate limits are now paced instead of retried in a loop (upstream #558, #582).** A 429 during polling raises `UpdateFailed` with `retry_after`, so Home Assistant schedules the next poll after the block instead of logging a traceback on every poll; a short block never polls sooner than the scan interval, while the first refresh passes the delay through so setup does not retry after a few seconds. A 429 during setup raises `ConfigEntryNotReady` with `retry_after` and no traceback, and the block is remembered per account and API URL in `hass.data`, so repeated setup attempts back off (60 s fallback, doubling up to 900 s) without contacting Ariston again. The fork's internal 429 retry loop (60–300 s sleeps, up to 3 retries) is removed — it would have stacked on top of the library's own wait-and-retry. The fork's retries for HTTP 5xx and timeouts, pending-write verification, settings refresh and estimated VELIS power sensor are unchanged.
+
 ## [2.1.1] - 2026-11-15
 
 ### Fixed
