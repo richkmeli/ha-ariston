@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-12-23
+
+Ports the relevant upstream changes of 2026-12-12 (`fustom/ariston-remotethermo-home-assistant-v3` #488, #597), adapted to the fork instead of cherry-picked. The Simplified Chinese translations (#585) and the Nuos Split model 6 energy-bucket fix (#598) were deliberately not ported: neither affects the maintainer's device or language.
+
+### Changed
+
+- Updated the `ariston` library to 0.19.27 (upstream #597), in `manifest.json` and `requirements.txt`.
+
+### Fixed
+
+- **Water-heater write verification hardening (upstream #488).** The fork already verified temperature, operation mode and power writes on the next poll (max three retries); that mechanism now also: only verifies against a poll that started after the write, waits instead of retrying on missing/`UNKNOWN`/non-finite readbacks, accepts half a device step of temperature rounding, reads the requested temperature on Lux devices (the displayed target is the maximum in BOOST), serializes initial writes, retries and the Nuos Split reduced-temperature write so commands land in send order, and paces the next poll when a retry hits an Ariston 429. `set_item_by_id` accepts zone 0 again for device-level properties such as `DhwTemp`/`DhwMode` (reversing the 2.1.0 restriction, which made those properties unreachable and contradicted `services.yaml`), ordered against pending DHW verifications.
+
+- **Diagnostics redaction widened**: user-chosen device/entry names, custom API URL/user agent are now redacted, and the last exception is reported by type only instead of a `repr` that could embed identifiers.
+
 ## [2.1.2] - 2026-12-08
 
 ### Changed
