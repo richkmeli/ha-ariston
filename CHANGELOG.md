@@ -9,11 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.1.3] - 2026-12-23
 
-Ports the upstream changes of 2026-12-12 (`fustom/ariston-remotethermo-home-assistant-v3` #585, #488, #597, #598), adapted to the fork instead of cherry-picked.
-
-### Added
-
-- **Simplified Chinese translations (upstream #585)**, adapted to the fork's config/options keys. Upstream's `extra_energy_features` option and BSB thermostat preset translations do not exist in the fork and were not carried over; the fork-only temperature-unit override and `no_device_found` strings are translated.
+Ports the relevant upstream changes of 2026-12-12 (`fustom/ariston-remotethermo-home-assistant-v3` #488, #597), adapted to the fork instead of cherry-picked. The Simplified Chinese translations (#585) and the Nuos Split model 6 energy-bucket fix (#598) were deliberately not ported: neither affects the maintainer's device or language.
 
 ### Changed
 
@@ -21,10 +17,8 @@ Ports the upstream changes of 2026-12-12 (`fustom/ariston-remotethermo-home-assi
 
 ### Fixed
 
-- **Nuos Split heat-pump electricity totals use today's two-hour buckets (upstream #598).** Models 6 and 7 report that series as 24 rolling two-hour buckets; the fork summed the whole series, reporting roughly two days as today. Only buckets assigned to the current local day are now summed. Other consumption types keep the fork's existing daily-series behaviour.
 - **Water-heater write verification hardening (upstream #488).** The fork already verified temperature, operation mode and power writes on the next poll (max three retries); that mechanism now also: only verifies against a poll that started after the write, waits instead of retrying on missing/`UNKNOWN`/non-finite readbacks, accepts half a device step of temperature rounding, reads the requested temperature on Lux devices (the displayed target is the maximum in BOOST), serializes initial writes, retries and the Nuos Split reduced-temperature write so commands land in send order, and paces the next poll when a retry hits an Ariston 429. `set_item_by_id` accepts zone 0 again for device-level properties such as `DhwTemp`/`DhwMode` (reversing the 2.1.0 restriction, which made those properties unreachable and contradicted `services.yaml`), ordered against pending DHW verifications.
 
-- **Ukrainian translations now load**: the file was named `ua.json`, but Home Assistant looks up the BCP 47 code `uk`, so Ukrainian users always saw English. Renamed to `uk.json`.
 - **Diagnostics redaction widened**: user-chosen device/entry names, custom API URL/user agent are now redacted, and the last exception is reported by type only instead of a `repr` that could embed identifiers.
 
 ## [2.1.2] - 2026-12-08

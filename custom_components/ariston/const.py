@@ -117,57 +117,13 @@ def _estimated_power(entity: Any) -> int | None:
     return rated_power if getattr(entity.device, "is_heating", None) else 0
 
 
-def _nuos_split_two_hour_total(
-    entity: Any, values: list, now: dt.datetime | None
-) -> float:
-    """Sum today's Nuos Split heat-pump buckets (two hours each).
-
-    Nuos Split models 6 and 7 report the heat-pump electricity series as
-    24 rolling two-hour buckets on the VELIS grid (odd UTC hours), with
-    the latest bucket being the last completed one. Summing the whole
-    series would report roughly two days as "today", so only buckets
-    assigned to the current local day are summed; a bucket spanning
-    midnight belongs to the new day. Upstream #576, #598.
-    """
-    local = dt_util.as_local(now) if now is not None else dt_util.now()
-    hour = dt_util.as_utc(local).replace(minute=0, second=0, microsecond=0)
-    # VELIS two-hour grid phase is odd UTC hours; latest is the last
-    # completed bucket, i.e. one bucket before the current one.
-    current_bucket = hour - ((hour.hour - 1) % 2) * dt.timedelta(hours=1)
-    latest = current_bucket - dt.timedelta(hours=2)
-    day_start = dt_util.start_of_local_day(local.date())
-    day_end = dt_util.start_of_local_day(local.date() + dt.timedelta(days=1))
-
-    def bucket_start(moment: dt.datetime) -> dt.datetime:
-        utc = dt_util.as_utc(moment).replace(minute=0, second=0, microsecond=0)
-        return utc - ((utc.hour - 1) % 2) * dt.timedelta(hours=1)
-
-    start, end = bucket_start(day_start), bucket_start(day_end)
-    total = 0.0
-    last = len(values) - 1
-    for index, value in enumerate(values):
-        if value is None:
-            continue
-        stamp = latest - (last - index) * dt.timedelta(hours=2)
-        if start <= stamp < end:
-            total += float(value)
-    return round(total, 3)
-
-
-def _daily_energy(
-    entity: Any,
-    consumption_type: ConsumptionType,
-    now: dt.datetime | None = None,
-) -> float | None:
+def _daily_energy(entity: Any, consumption_type: ConsumptionType) -> float | None:
     """Return today's energy consumption for a consumption type.
 
     The cloud exposes the ``LAST_DAY`` series as one value per hour of the
     current day. The upstream library only returns ``v[-1]`` (the last hour,
     which is almost always zero), so the whole series is summed here. The
     result matches the daily figure shown in the Ariston NET portal.
-
-    Exception: Nuos Split heat-pump electricity uses rolling two-hour
-    buckets (models 6 and 7), summed by local day above.
     """
     sequences = getattr(entity.device, "consumptions_sequences", None) or []
     for sequence in sequences:
@@ -178,16 +134,6 @@ def _daily_energy(
             values = sequence.get("v") or []
             if not values:
                 return None
-            device = entity.device
-            if (
-                consumption_type
-                == ConsumptionType.DOMESTIC_HOT_WATER_HEATING_PUMP_ELECTRICITY
-                and getattr(device, "system_type", None) == SystemType.VELIS
-                and getattr(device, "whe_type", None) == WheType.NuosSplit
-                and getattr(device, "whe_model_type", None) in (6, 7)
-                and len(values) == 24
-            ):
-                return _nuos_split_two_hour_total(entity, values, now)
             return round(sum(value for value in values if value is not None), 3)
     return None
 
