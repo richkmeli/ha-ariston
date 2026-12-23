@@ -12,7 +12,7 @@ This is a community fork of [fustom/ariston-remotethermo-home-assistant-v3](http
 - **Energy monitoring** — daily totals for the Energy Dashboard and optional estimated instantaneous power for VELIS devices.
 - **Diagnostics** — downloadable dump with credentials, gateway identifiers and geolocation redacted.
 - **Services** — `create_vacation` and `set_item_by_id` on supported GALEVO systems.
-- **Localization** — English, Italian, Catalan, Russian, Ukrainian, French, Spanish, Portuguese and Polish.
+- **Localization** — English, Italian, Catalan, Russian, Ukrainian, French, Spanish, Portuguese, Polish and Simplified Chinese.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 

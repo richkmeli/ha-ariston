@@ -60,10 +60,12 @@ async def test_diagnostics_redacts_identifiers():
     assert result["entry"]["data"]["password"] == "**REDACTED**"
     assert result["entry"]["data"]["device"]["gw"] == "**REDACTED**"
     assert result["entry"]["data"]["device"]["sn"] == "**REDACTED**"
-    assert result["entry"]["data"]["device"]["name"] == "Boiler"
+    assert result["entry"]["data"]["device"]["name"] == "**REDACTED**"
+    assert result["entry"]["title"] == "**REDACTED**"
     assert result["entry"]["options"]["scan_interval"] == 300
 
     device = result["coordinators"][COORDINATOR]["device"]
+    assert device["name"] == "**REDACTED**"
     assert device["whe_type"] == "Lux"
     assert device["plant_settings"] == {"MedMaxSetpointTemperature": 60}
     assert device["attributes"]["gw"] == "**REDACTED**"

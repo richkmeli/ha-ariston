@@ -20,7 +20,7 @@ from .const import (
     NAME,
     AristonWaterHeaterEntityDescription,
 )
-from .coordinator import DeviceDataUpdateCoordinator, PendingWrite
+from .coordinator import DeviceDataUpdateCoordinator
 from .entity import AristonEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -211,13 +211,14 @@ class AristonWaterHeater(AristonEntity, WaterHeaterEntity):
 
         # Convert temperature back to device's native unit if override is set
         device_temp = self._convert_temp_back(temperature)
-        await self.device.async_set_water_heater_temperature(device_temp)
         # In BOOST the device enforces its own setpoint, so verifying the
         # requested temperature would just trigger pointless retries.
-        if self.current_operation != "BOOST":
-            self.coordinator.pending_writes["temperature"] = PendingWrite(
-                prop="temperature", expected=device_temp
-            )
+        await self.coordinator.async_apply_write(
+            "temperature",
+            device_temp,
+            lambda: self.device.async_set_water_heater_temperature(device_temp),
+            verify=self.current_operation != "BOOST",
+        )
         self.async_write_ha_state()
 
     def _convert_temp_back(self, temp):
@@ -241,30 +242,35 @@ class AristonWaterHeater(AristonEntity, WaterHeaterEntity):
 
     async def async_set_operation_mode(self, operation_mode):
         """Set operation mode."""
-        await self.device.async_set_water_heater_operation_mode(operation_mode)
-        self.coordinator.pending_writes["operation_mode"] = PendingWrite(
-            prop="operation_mode", expected=operation_mode
+        await self.coordinator.async_apply_write(
+            "operation_mode",
+            operation_mode,
+            lambda: self.device.async_set_water_heater_operation_mode(
+                operation_mode
+            ),
         )
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
         """Turn the water heater off."""
-        await self.device.async_set_power(False)
-        if self.device.system_type == SystemType.VELIS:
-            self.coordinator.pending_writes["power"] = PendingWrite(
-                prop="power", expected=False
-            )
+        await self.coordinator.async_apply_write(
+            "power",
+            False,
+            lambda: self.device.async_set_power(False),
+            verify=self.device.system_type == SystemType.VELIS,
+        )
         self.async_write_ha_state()
         # Keep the power switch entity in sync without waiting for the poll.
         self.coordinator.async_update_listeners()
 
     async def async_turn_on(self, **kwargs) -> None:
         """Turn the water heater on."""
-        await self.device.async_set_power(True)
-        if self.device.system_type == SystemType.VELIS:
-            self.coordinator.pending_writes["power"] = PendingWrite(
-                prop="power", expected=True
-            )
+        await self.coordinator.async_apply_write(
+            "power",
+            True,
+            lambda: self.device.async_set_power(True),
+            verify=self.device.system_type == SystemType.VELIS,
+        )
         self.async_write_ha_state()
         # Keep the power switch entity in sync without waiting for the poll.
         self.coordinator.async_update_listeners()

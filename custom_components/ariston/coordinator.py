@@ -16,6 +16,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from ariston.ariston_api import ConnectionException
 from ariston.base_device import AristonBaseDevice
+from ariston.const import DeviceProperties, EvoDeviceProperties
+from ariston.lux_device import AristonLuxDevice
 
 from .const import COORDINATOR, DOMAIN, MIN_SCAN_INTERVAL_SECONDS
 
@@ -114,12 +116,19 @@ def rate_limit_retry_after(error: BaseException, api: Any = None) -> float | Non
 
 @dataclass
 class PendingWrite:
-    """A write whose effect still has to show up in a regular poll."""
+    """A write whose effect still has to show up in a regular poll.
+
+    ``after_update_sequence`` is the coordinator poll counter at write time:
+    only a poll that *started* after the write can confirm it, because a
+    poll already in flight may still carry pre-write state (and setters
+    mutate the device cache). Upstream #488.
+    """
 
     prop: str
     expected: Any
     tries: int = 0
     max_tries: int = 3
+    after_update_sequence: int = 0
 
 
 class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
@@ -153,6 +162,68 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         self.rated_power_w: int | None = None
         self._last_settings_refresh: datetime | None = None
         self._in_first_refresh = False
+        # Incremented before each poll starts; pending writes are only
+        # verified against polls with a higher sequence. Upstream #488.
+        self.update_sequence = 0
+        # Serializes initial writes, verification retries and the Nuos
+        # Split reduced-temperature write so commands land in send order.
+        self._write_lock = asyncio.Lock()
+
+    async def async_apply_write(
+        self,
+        prop: str,
+        expected: Any,
+        write: Callable[[], Coroutine[Any, Any, None]],
+        *,
+        verify: bool = True,
+    ) -> None:
+        """Send a write in order and verify it on a later poll.
+
+        Any older pending write for the same prop is superseded. With
+        ``verify=False`` the command is still ordered but not verified
+        (e.g. a temperature set while BOOST enforces its own setpoint).
+        """
+        async with self._write_lock:
+            self.pending_writes.pop(prop, None)
+            await write()
+            if verify:
+                self.pending_writes[prop] = PendingWrite(
+                    prop=prop,
+                    expected=expected,
+                    after_update_sequence=self.update_sequence,
+                )
+
+    async def async_set_item_by_id(
+        self, item_id: str, value: float, zone: int
+    ) -> None:
+        """Apply a GALEVO service write in order with matching DHW writes.
+
+        Zone 0 addresses device-level properties; a DHW temperature/mode
+        write there supersedes any pending verification of the same
+        setting, so the two must not race. Upstream #488.
+        """
+        dhw_props = {
+            DeviceProperties.DHW_TEMP: "temperature",
+            DeviceProperties.DHW_MODE: "operation_mode",
+        }
+        if zone == 0 and (prop := dhw_props.get(item_id)) is not None:
+            async with self._write_lock:
+                self.pending_writes.pop(prop, None)
+                await self.device.async_set_item_by_id(item_id, value, zone)
+            return
+        await self.device.async_set_item_by_id(item_id, value, zone)
+
+    async def async_set_reduced_temperature(self, value: float) -> None:
+        """Set Nuos Split reduced temperature in write order.
+
+        The command also writes the comfort value, so a pending comfort
+        temperature verification must wait for a poll started after it.
+        Upstream #488.
+        """
+        async with self._write_lock:
+            await self.device.async_set_water_heater_reduced_temperature(value)
+            if pending := self.pending_writes.get("temperature"):
+                pending.after_update_sequence = self.update_sequence
 
     async def async_config_entry_first_refresh(self) -> None:
         """First refresh during setup; marks it for the 429 delay rule."""
@@ -188,12 +259,14 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         needed. Settings are read from a separate endpoint and are refreshed
         at most every :data:`SETTINGS_REFRESH_INTERVAL`.
         """
+        self.update_sequence += 1
+        poll_sequence = self.update_sequence
         await self._async_device_update()
         # Only the main coordinator owns plant settings and entity writes.
         if self.coordinator_name != COORDINATOR:
             return
         await self._async_refresh_settings()
-        await self._async_check_pending_writes()
+        await self._async_check_pending_writes(poll_sequence)
 
     async def _async_refresh_settings(self) -> None:
         """Refresh plant settings without making the poll fail.
@@ -219,55 +292,149 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         except Exception as err:  # noqa: BLE001 - settings are optional
             _LOGGER.debug("Unable to refresh %s settings: %s", self.name, err)
 
-    async def _async_check_pending_writes(self) -> None:
+    def _pending_write_readback(self, prop: str, read_attr: str) -> Any:
+        """Return the polled value for a pending write, or None to wait.
+
+        A missing/partial readback (None, UNKNOWN mode, non-finite
+        temperature, getter failing on partial data) is not a mismatch:
+        verification waits for the next poll instead of retrying blind.
+        Upstream #488.
+        """
+        if prop == "temperature" and isinstance(self.device, AristonLuxDevice):
+            # The displayed target is the maximum in BOOST mode; the
+            # requested temperature is what the setter changes.
+            data = getattr(self.device, "data", None)
+            actual = (
+                data.get(EvoDeviceProperties.REQ_TEMP)
+                if isinstance(data, dict)
+                else None
+            )
+        else:
+            try:
+                actual = getattr(self.device, read_attr)
+            except (LookupError, TypeError):
+                return None
+        if prop == "operation_mode":
+            return actual if isinstance(actual, str) and actual != "UNKNOWN" else None
+        if prop == "temperature":
+            if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+                return None
+            return actual if math.isfinite(actual) else None
+        return actual
+
+    def _pending_write_matches(self, actual: Any, expected: Any) -> bool:
+        """Compare readback with the written value.
+
+        Temperatures allow half the device step of rounding (upstream
+        #488); everything else, including power booleans, is exact.
+        """
+        if (
+            isinstance(actual, bool)
+            or isinstance(expected, bool)
+            or not isinstance(actual, (int, float))
+            or not isinstance(expected, (int, float))
+        ):
+            return actual == expected
+        step = getattr(self.device, "water_heater_temperature_step", None)
+        if (
+            not isinstance(step, (int, float))
+            or isinstance(step, bool)
+            or not 0 < step < math.inf
+        ):
+            decimals = getattr(self.device, "water_heater_temperature_decimals", None)
+            step = (
+                10.0**-decimals
+                if isinstance(decimals, int)
+                and not isinstance(decimals, bool)
+                and decimals >= 0
+                else 0
+            )
+        return math.isclose(actual, expected, rel_tol=0, abs_tol=step / 2 + 1e-9)
+
+    async def _async_check_pending_writes(
+        self, poll_sequence: int | None = None
+    ) -> None:
         """Check pending writes against freshly polled device state.
 
         Match: clear. Mismatch with tries left: write again. Out of tries:
         warn and give up, so verification can never become a write loop.
+        Writes are only checked against a poll that started after them,
+        and a retry never overtakes an initial write still in flight.
+        Upstream #488, adapted to the fork's pending-write mechanism
+        (which also covers the power switch).
         """
-        for prop, pending in list(self.pending_writes.items()):
-            accessors = DEVICE_WRITE_PROPS.get(prop)
-            if accessors is None:
-                _LOGGER.warning(
-                    "No verification accessor for pending write %s; dropping it",
-                    prop,
-                )
-                del self.pending_writes[prop]
-                continue
+        if not self.pending_writes or self._write_lock.locked():
+            return
+        async with self._write_lock:
+            for prop, pending in list(self.pending_writes.items()):
+                if (
+                    poll_sequence is not None
+                    and poll_sequence <= pending.after_update_sequence
+                ):
+                    continue
+                accessors = DEVICE_WRITE_PROPS.get(prop)
+                if accessors is None:
+                    _LOGGER.warning(
+                        "No verification accessor for pending write %s; dropping it",
+                        prop,
+                    )
+                    del self.pending_writes[prop]
+                    continue
 
-            read_attr, write_attr = accessors
-            try:
-                actual = getattr(self.device, read_attr)
-            except (AttributeError, NameError):
-                # Device type does not expose this property.
-                del self.pending_writes[prop]
-                continue
+                read_attr, write_attr = accessors
+                try:
+                    exposed = hasattr(self.device, read_attr)
+                except (LookupError, TypeError):
+                    # Partial poll data: wait for the next cycle.
+                    continue
+                if not exposed and not (
+                    prop == "temperature"
+                    and isinstance(self.device, AristonLuxDevice)
+                ):
+                    # Device type does not expose this property.
+                    del self.pending_writes[prop]
+                    continue
+                actual = self._pending_write_readback(prop, read_attr)
+                if actual is None:
+                    continue
 
-            if actual == pending.expected:
-                del self.pending_writes[prop]
-                continue
+                if self._pending_write_matches(actual, pending.expected):
+                    del self.pending_writes[prop]
+                    continue
 
-            if pending.tries >= pending.max_tries:
-                _LOGGER.warning(
-                    "Write verification for %s gave up after %s tries "
-                    "(device stayed at %s, expected %s)",
-                    prop,
-                    pending.max_tries,
-                    actual,
-                    pending.expected,
-                )
-                del self.pending_writes[prop]
-                continue
+                if pending.tries >= pending.max_tries:
+                    _LOGGER.warning(
+                        "Write verification for %s gave up after %s tries "
+                        "(device stayed at %s, expected %s)",
+                        prop,
+                        pending.tries,
+                        actual,
+                        pending.expected,
+                    )
+                    del self.pending_writes[prop]
+                    continue
 
-            pending.tries += 1
-            try:
-                await getattr(self.device, write_attr)(pending.expected)
-            except Exception as err:  # noqa: BLE001 - a failed retry must never kill polling
-                _LOGGER.warning(
-                    "Retry write for %s failed (%s); trying again next poll",
-                    prop,
-                    err,
-                )
+                pending.tries += 1
+                try:
+                    await getattr(self.device, write_attr)(pending.expected)
+                except Exception as err:  # noqa: BLE001 - a failed retry must never kill polling
+                    retry_after = rate_limit_retry_after(
+                        err, getattr(self.device, "api", None)
+                    )
+                    if retry_after is not None:
+                        # Pace the next poll past the 429 block instead of
+                        # logging a traceback on every cycle. Upstream #488.
+                        raise UpdateFailed(
+                            "Ariston cloud is rate limiting requests (HTTP 429)",
+                            retry_after=self._paced_rate_limit_delay(retry_after),
+                        ) from None
+                    _LOGGER.warning(
+                        "Retry write for %s failed (%s); trying again next poll",
+                        prop,
+                        err,
+                    )
+                finally:
+                    pending.after_update_sequence = self.update_sequence
 
     def _async_update_with_retry(
         self, async_update_state: Callable[[], Coroutine[Any, Any, None]]

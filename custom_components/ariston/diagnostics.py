@@ -23,6 +23,12 @@ TO_REDACT = {
     "sn",
     "serial_number",
     "loc",
+    # User-chosen names/titles can contain surnames or addresses, and a
+    # custom API URL/user agent can point at internal infrastructure.
+    "name",
+    "title",
+    "api_url_setting",
+    "api_user_agent",
 }
 
 
@@ -66,7 +72,13 @@ async def async_get_config_entry_diagnostics(
 
         diagnostics["coordinators"][coordinator_name] = {
             "last_update_success": getattr(coordinator, "last_update_success", None),
-            "last_exception": repr(getattr(coordinator, "last_exception", None)),
+            # Exception messages can embed identifiers that key-based
+            # redaction cannot reach; the type is enough for triage.
+            "last_exception": (
+                type(coordinator.last_exception).__name__
+                if getattr(coordinator, "last_exception", None) is not None
+                else None
+            ),
             "device": _device_diagnostics(coordinator.device),
         }
 

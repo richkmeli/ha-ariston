@@ -11,7 +11,7 @@ from ariston.const import VelisDeviceProperties
 
 from . import AristonConfigEntry
 from .const import ARISTON_SWITCH_TYPES, AristonSwitchEntityDescription
-from .coordinator import DeviceDataUpdateCoordinator, PendingWrite
+from .coordinator import DeviceDataUpdateCoordinator
 from .entity import AristonEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,11 +61,14 @@ class AristonSwitch(AristonEntity, SwitchEntity):
 
     async def _async_set(self, value: bool) -> None:
         """Apply the write and verify the power switch on the next poll."""
-        await self.entity_description.set_value(self, value)
         if self.entity_description.key == VelisDeviceProperties.ON:
-            self.coordinator.pending_writes["power"] = PendingWrite(
-                prop="power", expected=value
+            await self.coordinator.async_apply_write(
+                "power",
+                value,
+                lambda: self.entity_description.set_value(self, value),
             )
+        else:
+            await self.entity_description.set_value(self, value)
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs) -> None:

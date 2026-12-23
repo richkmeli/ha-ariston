@@ -381,3 +381,108 @@ async def test_pending_power_write_retried_on_mismatch(coordinator, mock_device)
 
     mock_device.async_set_power.assert_awaited_once_with(False)
     assert pending.tries == 1
+
+
+async def test_pending_write_not_verified_against_poll_started_before_write(
+    coordinator, mock_device
+):
+    """A poll already in flight at write time cannot confirm or retry it."""
+    mock_device.water_heater_target_temperature = 50
+    mock_device.async_set_water_heater_temperature = AsyncMock()
+    pending = _pending_temperature()
+    pending.after_update_sequence = 5
+    coordinator.pending_writes["temperature"] = pending
+
+    await coordinator._async_check_pending_writes(poll_sequence=5)
+
+    mock_device.async_set_water_heater_temperature.assert_not_awaited()
+    assert pending.tries == 0
+
+    await coordinator._async_check_pending_writes(poll_sequence=6)
+
+    mock_device.async_set_water_heater_temperature.assert_awaited_once_with(55)
+    assert pending.tries == 1
+
+
+async def test_pending_write_waits_on_unknown_mode(coordinator, mock_device):
+    """An UNKNOWN readback is missing data, not a mismatch to retry."""
+    from custom_components.ariston.coordinator import PendingWrite
+
+    mock_device.water_heater_current_mode_text = "UNKNOWN"
+    mock_device.async_set_water_heater_operation_mode = AsyncMock()
+    pending = PendingWrite(prop="operation_mode", expected="MANUAL")
+    coordinator.pending_writes["operation_mode"] = pending
+
+    await coordinator._async_check_pending_writes()
+
+    mock_device.async_set_water_heater_operation_mode.assert_not_awaited()
+    assert pending.tries == 0
+    assert coordinator.pending_writes["operation_mode"] is pending
+
+
+async def test_pending_temperature_matches_within_device_rounding(coordinator):
+    """Half a device step of rounding counts as a confirmed write."""
+    coordinator.device = MagicMock()
+    coordinator.device.water_heater_temperature_step = 1
+    coordinator.device.water_heater_temperature_decimals = 0
+
+    assert coordinator._pending_write_matches(55, 55.4)
+    assert not coordinator._pending_write_matches(55, 55.6)
+    # Power booleans stay exact, never numeric-tolerant.
+    assert coordinator._pending_write_matches(False, False)
+    assert not coordinator._pending_write_matches(True, False)
+
+
+async def test_pending_write_retry_rate_limit_is_paced(coordinator, mock_device):
+    """A 429 on the retry write defers the next poll instead of looping."""
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    error = ConnectionException(429)
+    error.retry_after = 600
+    mock_device.water_heater_target_temperature = 50
+    mock_device.async_set_water_heater_temperature = AsyncMock(side_effect=error)
+    pending = _pending_temperature()
+    coordinator.pending_writes["temperature"] = pending
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_check_pending_writes()
+
+    assert pending.tries == 1
+    assert coordinator.pending_writes["temperature"] is pending
+
+
+async def test_apply_write_registers_pending_with_poll_sequence(
+    coordinator, mock_device
+):
+    """Ordered writes record the poll sequence they must be verified after."""
+    coordinator.update_sequence = 3
+    write = AsyncMock()
+
+    await coordinator.async_apply_write("temperature", 55, write)
+
+    write.assert_awaited_once_with()
+    pending = coordinator.pending_writes["temperature"]
+    assert pending.expected == 55
+    assert pending.after_update_sequence == 3
+
+    await coordinator.async_apply_write("temperature", 56, write, verify=False)
+
+    assert "temperature" not in coordinator.pending_writes
+
+
+async def test_reduced_temperature_write_defers_comfort_verification(
+    coordinator, mock_device
+):
+    """The reduced-temperature command also writes the comfort value."""
+    mock_device.async_set_water_heater_reduced_temperature = AsyncMock()
+    pending = _pending_temperature()
+    pending.after_update_sequence = 1
+    coordinator.pending_writes["temperature"] = pending
+    coordinator.update_sequence = 7
+
+    await coordinator.async_set_reduced_temperature(45)
+
+    mock_device.async_set_water_heater_reduced_temperature.assert_awaited_once_with(
+        45
+    )
+    assert pending.after_update_sequence == 7

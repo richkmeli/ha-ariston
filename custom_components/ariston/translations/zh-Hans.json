@@ -1,0 +1,39 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "设备已配置",
+      "reauth_successful": "重新认证成功"
+    },
+    "error": {
+      "cannot_connect": "连接失败",
+      "invalid_auth": "登录凭据无效",
+      "no_device_found": "Ariston NET 账户中未找到设备",
+      "unknown": "发生意外错误"
+    },
+    "step": {
+      "user": {
+        "data": {
+          "api_url_setting": "Ariston API 地址",
+          "api_user_agent": "Ariston API 用户代理",
+          "password": "密码",
+          "username": "用户名"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "bus_errors_scan_interval": "总线错误轮询间隔（秒）",
+          "energy_scan_interval": "能耗轮询间隔（分钟）",
+          "rated_power_w": "设备额定功率（W）",
+          "scan_interval": "分区轮询间隔（秒）",
+          "water_heater_temperature_unit_override": "热水器温度单位覆盖"
+        },
+        "description": "覆盖热水器的温度单位。如果温度显示不正确（例如 253°F 而不是 123°F），请设置为 'fahrenheit'。'auto' 使用设备默认值。留空可禁用估算瞬时功率传感器。",
+        "title": "配置 Ariston"
+      }
+    }
+  }
+}

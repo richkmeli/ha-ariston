@@ -340,14 +340,23 @@ async def test_create_vacation_service_refreshes_target_device(hass, entry):
     coordinator.async_request_refresh.assert_awaited_once()
 
 
-def test_set_item_schema_requires_a_real_zone():
-    """The set_item_by_id service rejects zone 0."""
+def test_set_item_schema_allows_device_zone_zero():
+    """Zone 0 addresses device-level properties such as DhwTemp."""
+    result = SET_ITEM_BY_ID_SCHEMA(
+        {
+            ATTR_DEVICE_ID: "device-id",
+            ATTR_ITEM_ID: "DhwTemp",
+            ATTR_ZONE: 0,
+            ATTR_VALUE: 42.5,
+        }
+    )
+    assert result[ATTR_ZONE] == 0
     with pytest.raises(vol.Invalid):
         SET_ITEM_BY_ID_SCHEMA(
             {
                 ATTR_DEVICE_ID: "device-id",
                 ATTR_ITEM_ID: "item",
-                ATTR_ZONE: 0,
+                ATTR_ZONE: -1,
                 ATTR_VALUE: 42.5,
             }
         )
@@ -366,9 +375,9 @@ async def test_set_item_service_refreshes_target_device(hass, entry):
 
     target_device = MagicMock()
     target_device.system_type = SystemType.GALEVO
-    target_device.async_set_item_by_id = AsyncMock()
     coordinator = MagicMock()
     coordinator.device = target_device
+    coordinator.async_set_item_by_id = AsyncMock()
     coordinator.async_request_refresh = AsyncMock()
     target_entry = MagicMock()
     target_entry.runtime_data = {COORDINATOR: coordinator}
@@ -391,5 +400,5 @@ async def test_set_item_service_refreshes_target_device(hass, entry):
             )
         )
 
-    target_device.async_set_item_by_id.assert_awaited_once_with("item", 42.5, 1)
+    coordinator.async_set_item_by_id.assert_awaited_once_with("item", 42.5, 1)
     coordinator.async_request_refresh.assert_awaited_once()
