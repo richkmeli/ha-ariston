@@ -82,6 +82,18 @@ def coordinator(device):
     coordinator.device = device
     coordinator.rated_power_w = None
     coordinator.config_entry.options = {}
+    coordinator.pending_writes = {}
+
+    async def _apply_write(prop, expected, write, *, verify=True):
+        await write()
+        if verify:
+            from custom_components.ariston.coordinator import PendingWrite
+
+            coordinator.pending_writes[prop] = PendingWrite(
+                prop=prop, expected=expected
+            )
+
+    coordinator.async_apply_write = AsyncMock(side_effect=_apply_write)
     return coordinator
 
 

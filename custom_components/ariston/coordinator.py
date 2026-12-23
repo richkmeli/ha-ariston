@@ -193,9 +193,7 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                     after_update_sequence=self.update_sequence,
                 )
 
-    async def async_set_item_by_id(
-        self, item_id: str, value: float, zone: int
-    ) -> None:
+    async def async_set_item_by_id(self, item_id: str, value: float, zone: int) -> None:
         """Apply a GALEVO service write in order with matching DHW writes.
 
         Zone 0 addresses device-level properties; a DHW temperature/mode
@@ -388,8 +386,7 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                     # Partial poll data: wait for the next cycle.
                     continue
                 if not exposed and not (
-                    prop == "temperature"
-                    and isinstance(self.device, AristonLuxDevice)
+                    prop == "temperature" and isinstance(self.device, AristonLuxDevice)
                 ):
                     # Device type does not expose this property.
                     del self.pending_writes[prop]

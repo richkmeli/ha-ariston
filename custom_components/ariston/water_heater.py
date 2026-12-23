@@ -245,9 +245,7 @@ class AristonWaterHeater(AristonEntity, WaterHeaterEntity):
         await self.coordinator.async_apply_write(
             "operation_mode",
             operation_mode,
-            lambda: self.device.async_set_water_heater_operation_mode(
-                operation_mode
-            ),
+            lambda: self.device.async_set_water_heater_operation_mode(operation_mode),
         )
         self.async_write_ha_state()
 
