@@ -50,6 +50,15 @@ def _device_diagnostics(device: Any) -> dict[str, Any]:
     }
 
 
+def _rate_limit_snapshot(coordinator: Any) -> dict[str, Any] | None:
+    """Return the coordinator's 429 back-off snapshot, if it has one."""
+    snapshot = getattr(getattr(coordinator, "rate_limit", None), "snapshot", None)
+    if not callable(snapshot):
+        return None
+    result = snapshot()
+    return result if isinstance(result, dict) else None
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: AristonConfigEntry
 ) -> dict[str, Any]:
@@ -71,6 +80,9 @@ async def async_get_config_entry_diagnostics(
             continue
 
         diagnostics["coordinators"][coordinator_name] = {
+            # 429 back-off state (streak and remaining block), without any
+            # account identifier: enough to triage rate-limit reports.
+            "rate_limit": _rate_limit_snapshot(coordinator),
             "last_update_success": getattr(coordinator, "last_update_success", None),
             # Exception messages can embed identifiers that key-based
             # redaction cannot reach; the type is enough for triage.

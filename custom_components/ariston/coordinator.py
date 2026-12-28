@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,7 +10,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from ariston.ariston_api import ConnectionException
@@ -20,15 +19,25 @@ from ariston.const import DeviceProperties, EvoDeviceProperties
 from ariston.lux_device import AristonLuxDevice
 
 from .const import COORDINATOR, DOMAIN, MIN_SCAN_INTERVAL_SECONDS
+from .rate_limit import (
+    RateLimitState,
+    get_rate_limit_state,
+    owner_for_entry,
+    pad_block_delay,
+    rate_limit_retry_after,
+)
+
+# Re-exported for the setup code and tests that import them from here.
+__all__ = [
+    "DEVICE_WRITE_PROPS",
+    "DeviceDataUpdateCoordinator",
+    "PendingWrite",
+    "is_auth_error",
+    "pad_block_delay",
+    "rate_limit_retry_after",
+]
 
 _LOGGER = logging.getLogger(__name__)
-
-# Home Assistant schedules a coordinator's next refresh from the loop time
-# truncated to whole seconds, so a timer can fire up to a second early. Pad
-# every delay reported for a block so the retry lands after the block ends,
-# instead of being skipped by the client and pushed back a full interval.
-# (Upstream #558.)
-RATE_LIMIT_MARGIN_SECONDS = 2
 
 # Retryable HTTP status codes, retried inside the poll with a short backoff.
 # 429 is NOT in here: the ariston library (0.19.21+) already sleeps out the
@@ -71,47 +80,6 @@ def is_auth_error(error: ConnectionException) -> bool:
         return True
     message = str(error).lower()
     return any(fragment in message for fragment in AUTH_ERROR_MESSAGES)
-
-
-def pad_block_delay(retry_after: float) -> float:
-    """Return retry_after rounded up, plus a margin for timer rounding."""
-    return math.ceil(retry_after) + RATE_LIMIT_MARGIN_SECONDS
-
-
-def _find_rate_limit(error: BaseException | None) -> ConnectionException | None:
-    """Return the Ariston 429 in error or its cause chain, if any.
-
-    The client wraps a 429 raised during login in an empty
-    ConnectionException, so the status is only on error.__cause__.
-    (Upstream #558.)
-    """
-    seen: set[int] = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, ConnectionException) and error.args[:1] == (429,):
-            return error
-        error = error.__cause__
-    return None
-
-
-def rate_limit_retry_after(error: BaseException, api: Any = None) -> float | None:
-    """Return seconds to wait if error is an Ariston 429, else None.
-
-    The delay comes from a retry_after attribute on the exception when the
-    client provides one (ariston >= 0.19.21), otherwise from the client's own
-    block deadline (AristonAPI._blocked_until), which it sets from the block
-    duration in the 429 body. 0 means rate limited with no known duration.
-    (Upstream #558, adapted: the fork reads the deadline from the device's
-    API instance when available, else from the Ariston client passed in.)
-    """
-    if (rate_limit := _find_rate_limit(error)) is None:
-        return None
-    if (retry_after := getattr(rate_limit, "retry_after", None)) is not None:
-        return max(0.0, float(retry_after))
-    blocked_until = getattr(api, "_blocked_until", None)
-    if isinstance(blocked_until, (int, float)):
-        return max(0.0, blocked_until - time.time())
-    return 0.0
 
 
 @dataclass
@@ -168,6 +136,49 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         # Serializes initial writes, verification retries and the Nuos
         # Split reduced-temperature write so commands land in send order.
         self._write_lock = asyncio.Lock()
+        # Remembered 429 back-off, shared with every coordinator and entry
+        # for the same Ariston account (see rate_limit.py).
+        self.rate_limit: RateLimitState = get_rate_limit_state(
+            hass, owner_for_entry(entry)
+        )
+
+    def _rate_limit_error(self, remaining: float) -> HomeAssistantError:
+        """Build the honest error for a command refused by the 429 gate."""
+        minutes = max(1, math.ceil(remaining / 60))
+        return HomeAssistantError(
+            "Ariston cloud is rate limiting requests (HTTP 429); "
+            f"the command was not sent, try again in about {minutes} minutes"
+        )
+
+    async def async_guarded_write(
+        self, write: Callable[[], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Send one device command unless a 429 block is remembered.
+
+        During a block the command is refused locally instead of hitting
+        the cloud (or the library's own block window) again: automations
+        retrying every minute must not keep the account blocked. A 429
+        from the command itself is remembered in the shared back-off and
+        reported as a plain Home Assistant error, not a raw library
+        exception. The command is never queued silently: the caller is
+        told it was not sent.
+        """
+        if (remaining := self.rate_limit.remaining()) > 0:
+            raise self._rate_limit_error(remaining)
+        try:
+            await write()
+        except Exception as err:
+            api = getattr(self.device, "api", None)
+            if (retry_after := rate_limit_retry_after(err, api)) is not None:
+                delay = self.rate_limit.register(retry_after)
+                _LOGGER.warning(
+                    "Rate limited by Ariston API (429) on write; "
+                    "backing off for %s seconds (streak %s)",
+                    round(delay),
+                    self.rate_limit.streak,
+                )
+                raise self._rate_limit_error(delay) from err
+            raise
 
     async def async_apply_write(
         self,
@@ -179,13 +190,15 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
     ) -> None:
         """Send a write in order and verify it on a later poll.
 
-        Any older pending write for the same prop is superseded. With
+        Any older pending write for the same prop is superseded, but only
+        once the new command was actually sent: a command refused by the
+        429 gate leaves the older verification in place. With
         ``verify=False`` the command is still ordered but not verified
         (e.g. a temperature set while BOOST enforces its own setpoint).
         """
         async with self._write_lock:
+            await self.async_guarded_write(write)
             self.pending_writes.pop(prop, None)
-            await write()
             if verify:
                 self.pending_writes[prop] = PendingWrite(
                     prop=prop,
@@ -206,10 +219,14 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         }
         if zone == 0 and (prop := dhw_props.get(item_id)) is not None:
             async with self._write_lock:
+                await self.async_guarded_write(
+                    lambda: self.device.async_set_item_by_id(item_id, value, zone)
+                )
                 self.pending_writes.pop(prop, None)
-                await self.device.async_set_item_by_id(item_id, value, zone)
             return
-        await self.device.async_set_item_by_id(item_id, value, zone)
+        await self.async_guarded_write(
+            lambda: self.device.async_set_item_by_id(item_id, value, zone)
+        )
 
     async def async_set_reduced_temperature(self, value: float) -> None:
         """Set Nuos Split reduced temperature in write order.
@@ -219,7 +236,9 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         Upstream #488.
         """
         async with self._write_lock:
-            await self.device.async_set_water_heater_reduced_temperature(value)
+            await self.async_guarded_write(
+                lambda: self.device.async_set_water_heater_reduced_temperature(value)
+            )
             if pending := self.pending_writes.get("temperature"):
                 pending.after_update_sequence = self.update_sequence
 
@@ -231,24 +250,34 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         finally:
             self._in_first_refresh = False
 
-    def _paced_rate_limit_delay(self, retry_after: float) -> float | None:
-        """Return the retry_after to report for a 429, or None for the default.
+    def _reported_rate_limit_delay(self, delay: float) -> float | None:
+        """Return the retry_after to report for a block, or None for default.
 
         On the config entry's first refresh, Home Assistant would otherwise
-        retry setup after its own short back-off, so any known delay is passed
-        on. Every other refresh only ever slows down: a block whose padded
-        delay is not longer than the scan interval keeps the normal schedule.
-        (Upstream #558.)
+        retry setup after its own short back-off, so the padded delay is
+        always passed on. Every other refresh only ever slows down: a block
+        shorter than the scan interval keeps the normal schedule (the
+        remembered gate still refuses manual refreshes and writes until it
+        expires), a longer one pushes the next poll past the block.
+        (Upstream #558 pacing rule, delay now from the remembered back-off.)
         """
-        if not retry_after:
-            return None
-        delay = pad_block_delay(retry_after)
+        padded = pad_block_delay(delay)
         if self._in_first_refresh:
-            return delay
-        # Compare the padded delay: a block as long as the interval would
-        # otherwise leave the retry to the normal timer, which can fire early.
+            return padded
         interval = self.update_interval.total_seconds() if self.update_interval else 0
-        return delay if delay > interval else None
+        return padded if padded > interval else None
+
+    def _register_rate_limit(self, retry_after: float) -> float:
+        """Remember a 429 in the shared back-off and log it once."""
+        delay = self.rate_limit.register(retry_after)
+        _LOGGER.warning(
+            "Rate limited by Ariston API (429); backing off for %s seconds "
+            "(streak %s, server duration %s)",
+            round(delay),
+            self.rate_limit.streak,
+            f"{round(retry_after)}s" if retry_after else "unknown",
+        )
+        return delay
 
     async def _async_update_and_verify(self) -> None:
         """Poll the device, refresh settings and verify pending writes.
@@ -274,7 +303,7 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         otherwise stay frozen until the config entry is reloaded.
         """
         update_settings = getattr(self.device, "async_update_settings", None)
-        if update_settings is None:
+        if update_settings is None or self.rate_limit.remaining() > 0:
             return
 
         now = datetime.now(UTC)
@@ -288,7 +317,13 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         try:
             await update_settings()
         except Exception as err:  # noqa: BLE001 - settings are optional
-            _LOGGER.debug("Unable to refresh %s settings: %s", self.name, err)
+            # A 429 here still means the account is blocked: remember it so
+            # the next poll and any write are gated instead of probing.
+            api = getattr(self.device, "api", None)
+            if (retry_after := rate_limit_retry_after(err, api)) is not None:
+                self._register_rate_limit(retry_after)
+            else:
+                _LOGGER.debug("Unable to refresh %s settings: %s", self.name, err)
 
     def _pending_write_readback(self, prop: str, read_attr: str) -> Any:
         """Return the polled value for a pending write, or None to wait.
@@ -361,7 +396,13 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
         Upstream #488, adapted to the fork's pending-write mechanism
         (which also covers the power switch).
         """
-        if not self.pending_writes or self._write_lock.locked():
+        if (
+            not self.pending_writes
+            or self._write_lock.locked()
+            or self.rate_limit.remaining() > 0
+        ):
+            # During a remembered 429 block verification simply waits for
+            # the first successful poll after it, like everything else.
             return
         async with self._write_lock:
             for prop, pending in list(self.pending_writes.items()):
@@ -419,11 +460,12 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                         err, getattr(self.device, "api", None)
                     )
                     if retry_after is not None:
-                        # Pace the next poll past the 429 block instead of
-                        # logging a traceback on every cycle. Upstream #488.
+                        # Remember the block and pace the next poll past it
+                        # instead of retrying the write on every cycle.
+                        delay = self._register_rate_limit(retry_after)
                         raise UpdateFailed(
                             "Ariston cloud is rate limiting requests (HTTP 429)",
-                            retry_after=self._paced_rate_limit_delay(retry_after),
+                            retry_after=self._reported_rate_limit_delay(delay),
                         ) from None
                     _LOGGER.warning(
                         "Retry write for %s failed (%s); trying again next poll",
@@ -442,8 +484,35 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
             last_exception: Exception | None = None
 
             for attempt in range(MAX_RETRIES + 1):
+                # Remembered 429 block: refuse locally, without contacting
+                # the cloud, logging a warning or advancing the streak.
+                # Checked before every attempt, so it also covers the other
+                # coordinators, manual refreshes, reloads and this poll's
+                # own 5xx retries while the account is known to be blocked.
+                if (remaining := self.rate_limit.remaining()) > 0:
+                    _LOGGER.debug(
+                        "Skipping %s poll: Ariston 429 back-off for another "
+                        "%s seconds (streak %s)",
+                        self.name,
+                        round(remaining),
+                        self.rate_limit.streak,
+                    )
+                    raise UpdateFailed(
+                        "Ariston cloud is rate limiting requests (HTTP 429)",
+                        retry_after=self._reported_rate_limit_delay(remaining),
+                    )
                 try:
                     await async_update_state()
+                    # Only the main poll proves the plant endpoint is back:
+                    # a bus-errors/energy success must not reset the streak
+                    # while the main endpoint stays blocked (upstream #615).
+                    if self.coordinator_name == COORDINATOR and (
+                        self.rate_limit.record_success()
+                    ):
+                        _LOGGER.info(
+                            "Ariston API recovered from rate limiting (429); "
+                            "normal polling resumed"
+                        )
                     return
                 except ConnectionException as err:
                     last_exception = err
@@ -457,23 +526,19 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator[None]):
                         ) from err
 
                     # Rate limit (429): never retry inside the poll. The
-                    # ariston library already slept out the block window and
+                    # library may already have slept out a known block and
                     # retried once; a 429 that still reaches us means the
-                    # block is still active. Report it as a paced
-                    # UpdateFailed so Home Assistant schedules the next poll
-                    # after the block, without a traceback on every poll.
-                    # (Upstream #558.)
+                    # block is still active. Remember it in the shared
+                    # back-off (escalating while no main poll succeeds, even
+                    # when the server duration is short or unknown) and
+                    # report a paced UpdateFailed, without a traceback.
+                    # (Upstream #558, #615.)
                     api = getattr(self.device, "api", None)
                     if (retry_after := rate_limit_retry_after(err, api)) is not None:
-                        delay = self._paced_rate_limit_delay(retry_after)
-                        _LOGGER.warning(
-                            "Rate limited by Ariston API (429); "
-                            "next poll in %s seconds",
-                            delay if delay is not None else "the usual interval",
-                        )
+                        delay = self._register_rate_limit(retry_after)
                         raise UpdateFailed(
                             "Ariston cloud is rate limiting requests (HTTP 429)",
-                            retry_after=delay,
+                            retry_after=self._reported_rate_limit_delay(delay),
                         ) from err
 
                     status_code = err.args[0] if err.args else None

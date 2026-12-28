@@ -98,5 +98,7 @@ class AristonNumber(AristonEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float):
         """Update the current value."""
-        await self.entity_description.set_native_value(self, value)
+        await self.coordinator.async_guarded_write(
+            lambda: self.entity_description.set_native_value(self, value)
+        )
         self.async_write_ha_state()

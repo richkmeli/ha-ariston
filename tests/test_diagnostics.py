@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from custom_components.ariston.rate_limit import RateLimitState
+
 from ariston.const import SystemType, WheType
 
 from custom_components.ariston.const import COORDINATOR, ENERGY_COORDINATOR
@@ -27,6 +29,7 @@ def _entry():
 
 def _coordinator():
     coordinator = MagicMock()
+    coordinator.rate_limit = RateLimitState(streak=2, last_delay=600)
     coordinator.last_update_success = True
     coordinator.last_exception = None
     coordinator.device.name = "Boiler"
@@ -64,6 +67,11 @@ async def test_diagnostics_redacts_identifiers():
     assert result["entry"]["title"] == "**REDACTED**"
     assert result["entry"]["options"]["scan_interval"] == 300
 
+    assert result["coordinators"][COORDINATOR]["rate_limit"] == {
+        "streak": 2,
+        "blocked_seconds_remaining": 0,
+        "last_delay_seconds": 600,
+    }
     device = result["coordinators"][COORDINATOR]["device"]
     assert device["name"] == "**REDACTED**"
     assert device["whe_type"] == "Lux"

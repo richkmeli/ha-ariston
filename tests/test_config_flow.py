@@ -314,3 +314,34 @@ async def test_options_flow_clamps_defaults_and_enforces_minimums():
         schema({ENERGY_SCAN_INTERVAL: MIN_ENERGY_SCAN_INTERVAL_MINUTES - 1})
     with pytest.raises(vol.Invalid):
         schema({BUS_ERRORS_SCAN_INTERVAL: MIN_BUS_ERRORS_SCAN_INTERVAL_SECONDS - 1})
+
+
+async def test_async_step_user_rate_limited(config_flow):
+    """A 429 shows the dedicated rate_limited error, not cannot_connect."""
+    config_flow.hass.data = {}
+    user_input = {
+        "username": "test@example.com",
+        "password": "password123",
+        "api_url_setting": "https://api.ariston.com",
+        "api_user_agent": "TestAgent/1.0",
+    }
+
+    with patch("custom_components.ariston.config_flow.Ariston") as mock_ariston_class:
+        mock_ariston = AsyncMock()
+        mock_ariston_class.return_value = mock_ariston
+        mock_ariston.async_connect = AsyncMock(
+            side_effect=ConnectionException(429, retry_after=60)
+        )
+
+        result = await config_flow.async_step_user(user_input)
+
+        assert result["type"] == "form"
+        assert result["errors"]["base"] == "rate_limited"
+
+        # Resubmitting while the block is remembered does not contact
+        # Ariston again.
+        mock_ariston.async_connect.reset_mock()
+        result = await config_flow.async_step_user(user_input)
+
+        assert result["errors"]["base"] == "rate_limited"
+        mock_ariston.async_connect.assert_not_awaited()

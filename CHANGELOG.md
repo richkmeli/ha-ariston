@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.4] - 2026-12-28
+
+### Fixed
+
+- **Persistent Ariston 429 rate limits now back off instead of probing forever (upstream #615).** When the cloud keeps answering HTTP 429 with a short or unparsable block duration, the library cooldown (60-600 s, reset by any successful request) and the normal poll interval could combine into a request and a warning every few minutes indefinitely. The integration now remembers one escalating back-off per Ariston account and API URL, shared by all coordinators, config entries, setup and the config flow for the lifetime of the Home Assistant process: consecutive 429s without a successful main poll wait 300, 600, 1200, 2400, then 3600 s (one probe per hour at most, plus up to 30 s upward jitter), a longer server-provided duration is always honoured, and only a successful main poll resets the streak (a bus-errors/energy success or a write no longer does). While a block is remembered, polls, manual refreshes, reloads and device commands are refused locally with an honest error instead of contacting the cloud or logging a warning each time; entities stay `unavailable` rather than showing stale values as current. The config flow reports a dedicated `rate_limited` error (English and Italian) without contacting Ariston during a remembered block, and diagnostics include the back-off streak and remaining block. The state is deliberately not persisted across a Home Assistant restart: one probe is made, and if the block persists the escalation restarts from 300 s.
+
 ## [2.1.3] - 2026-12-23
 
 Ports the relevant upstream changes of 2026-12-12 (`fustom/ariston-remotethermo-home-assistant-v3` #488, #597), adapted to the fork instead of cherry-picked. The Simplified Chinese translations (#585) and the Nuos Split model 6 energy-bucket fix (#598) were deliberately not ported: neither affects the maintainer's device or language.

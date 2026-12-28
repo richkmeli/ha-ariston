@@ -14,7 +14,8 @@
       "cannot_connect": "Failed to connect to Ariston API",
       "invalid_auth": "Invalid username or password",
       "no_device_found": "No device found in the Ariston NET account",
-      "unknown": "Unexpected error occurred"
+      "unknown": "Unexpected error occurred",
+      "rate_limited": "Ariston cloud is rate limiting requests (HTTP 429); try again later"
     },
     "abort": {
       "already_configured": "Device is already configured",
