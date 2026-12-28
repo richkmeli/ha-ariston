@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
@@ -47,9 +46,10 @@ from .const import (
     MIN_SCAN_INTERVAL_SECONDS,
     RATED_POWER_W,
 )
-from .coordinator import (
-    DeviceDataUpdateCoordinator,
-    is_auth_error,
+from .coordinator import DeviceDataUpdateCoordinator, is_auth_error
+from .rate_limit import (
+    get_rate_limit_state,
+    owner_for_entry,
     pad_block_delay,
     rate_limit_retry_after,
 )
@@ -97,21 +97,14 @@ SET_ITEM_BY_ID_SCHEMA = vol.Schema(
 )
 
 
-# Keep the setup block owner, deadline and cooldown across failed setup
-# attempts. (Upstream #558, #582.)
-RATE_LIMIT_UNTIL = f"{DOMAIN}_rate_limit_until"
-RATE_LIMIT_FALLBACK_SECONDS = 60
-RATE_LIMIT_MAX_BACKOFF_SECONDS = 900
-
-
-def _rate_limited(retry_after: float | None) -> ConfigEntryNotReady:
+def _rate_limited(retry_after: float) -> ConfigEntryNotReady:
     """Build the ConfigEntryNotReady for an Ariston 429 block."""
     not_ready = ConfigEntryNotReady(
         "Ariston cloud is rate limiting requests (HTTP 429)"
     )
     # Set as an attribute: the retry_after keyword only exists on Home
     # Assistant 2026.11+, older versions ignore the attribute.
-    not_ready.retry_after = pad_block_delay(retry_after) if retry_after else None
+    not_ready.retry_after = pad_block_delay(retry_after)
     return not_ready
 
 
@@ -129,72 +122,6 @@ def _reported_delay(error: BaseException) -> float | None:
             return retry_after
         error = error.__cause__
     return None
-
-
-def _block_owner(entry: ConfigEntry) -> tuple[str, str]:
-    """Return the account and API URL a remembered block belongs to.
-
-    Reauthentication can change either one while keeping the entry ID; a block
-    on the old account or endpoint must not hold back the new one.
-    """
-    return (
-        entry.data.get(CONF_USERNAME, ""),
-        entry.data.get(API_URL_SETTING, ARISTON_API_URL),
-    )
-
-
-def _rate_limit_blocks(hass: HomeAssistant) -> dict:
-    """Return the remembered setup blocks, or an empty mapping.
-
-    Fork tests use a MagicMock hass whose .data is not a dict; treat that
-    as no remembered block instead of failing setup.
-    """
-    data = getattr(hass, "data", None)
-    if not isinstance(data, dict):
-        return {}
-    blocks = data.get(RATE_LIMIT_UNTIL)
-    return blocks if isinstance(blocks, dict) else {}
-
-
-def _remember_block(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    owner: tuple[str, str],
-    retry_after: float,
-) -> float:
-    """Save the setup cooldown and return the time to wait in seconds.
-
-    owner is the account and API URL the blocked requests were sent with,
-    captured before sending them: the entry may have changed since.
-    Repeated setup 429s double the cooldown (up to 900 s) instead of
-    retrying the setup at Home Assistant's short back-off.
-    """
-    data = getattr(hass, "data", None)
-    if not isinstance(data, dict):
-        return retry_after or RATE_LIMIT_FALLBACK_SECONDS
-    blocks = data.setdefault(RATE_LIMIT_UNTIL, {})
-    if (block := blocks.get(entry.entry_id)) is not None:
-        previous_owner, _, previous_cooldown = block
-        if previous_owner == owner:
-            retry_after = max(
-                retry_after, min(2 * previous_cooldown, RATE_LIMIT_MAX_BACKOFF_SECONDS)
-            )
-
-    cooldown = retry_after or RATE_LIMIT_FALLBACK_SECONDS
-    blocks[entry.entry_id] = (owner, time.time() + cooldown, cooldown)
-    return cooldown
-
-
-def _remaining_block(hass: HomeAssistant, entry: ConfigEntry) -> float:
-    """Return seconds left on a remembered block for this entry's account."""
-    blocks = _rate_limit_blocks(hass)
-    if (block := blocks.get(entry.entry_id)) is None:
-        return 0.0
-    owner, blocked_until, _ = block
-    if owner != _block_owner(entry):
-        del blocks[entry.entry_id]  # account or API URL changed
-        return 0.0
-    return blocked_until - time.time()
 
 
 def _async_get_target_coordinator(
@@ -272,7 +199,11 @@ def _async_register_galevo_services(hass: HomeAssistant) -> None:
         coordinator = _async_get_target_coordinator(
             hass, service_call.data[ATTR_DEVICE_ID]
         )
-        await coordinator.device.async_set_holiday(service_call.data.get(ATTR_END_DATE))
+        await coordinator.async_guarded_write(
+            lambda: coordinator.device.async_set_holiday(
+                service_call.data.get(ATTR_END_DATE)
+            )
+        )
         await coordinator.async_request_refresh()
 
     async def async_set_item_by_id_service(service_call) -> None:
@@ -345,13 +276,14 @@ def _get_option_interval(
 
 async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> bool:
     """Set up Ariston from a config entry."""
-    # Home Assistant also retries setup when it finishes starting, whatever
-    # retry_after said: do not contact Ariston while a known block lasts.
-    if (remaining := _remaining_block(hass, entry)) > 0:
+    # The remembered 429 back-off is shared per account with the
+    # coordinators: a reload, an options change or Home Assistant's own
+    # setup retry must not contact Ariston while a block is remembered,
+    # whoever learned about it. (Upstream #558, #582, #615.)
+    owner = owner_for_entry(entry)
+    rate_limit = get_rate_limit_state(hass, owner)
+    if (remaining := rate_limit.remaining()) > 0:
         raise _rate_limited(remaining)
-
-    # The account and API URL this attempt uses, for any block it runs into.
-    owner = _block_owner(entry)
     ariston = Ariston()
     try:
         api_url_setting = entry.data.get(API_URL_SETTING, ARISTON_API_URL)
@@ -384,6 +316,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> b
         try:
             await device.async_get_features()
         except Exception as err:
+            if (
+                retry_after := rate_limit_retry_after(
+                    err, getattr(ariston, "api", None)
+                )
+            ) is not None:
+                # Remember the block even when setup continues on cached
+                # features: the first refresh is then gated locally.
+                rate_limit.register(retry_after)
             # VELIS devices load plant settings inside async_get_features; a
             # failing settings endpoint must not block the whole setup, because
             # the coordinator retries the refresh in the background.
@@ -419,6 +359,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> b
             coordinator.rated_power_w = None
 
         await coordinator.async_config_entry_first_refresh()
+        # The main coordinator already reset the 429 streak on success;
+        # idempotent here, and deliberately before the optional
+        # bus-errors/energy refreshes so a 429 from those stays remembered.
+        rate_limit.record_success()
 
         # Migrate registry data after the first poll, when features and zones
         # are populated, but before platforms register their entities.
@@ -480,19 +424,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> b
     except ConfigEntryAuthFailed:
         raise
     except ConfigEntryNotReady as error:
-        # A 429 on the first refresh: remember the block, taking its delay
-        # from the coordinator or, failing that, from the client's deadline.
+        # A 429 on the first refresh: the coordinator already remembered
+        # the block in the shared back-off; registering again is a no-op
+        # while it lasts and only extends it if the server asked for more.
+        # The gate-raised failure has no 429 in its chain, only the
+        # coordinator's reported delay, which is passed through as-is.
         api = getattr(ariston, "api", None)
+        reported_delay = _reported_delay(error)
         if (retry_after := rate_limit_retry_after(error, api)) is not None:
-            reported_delay = _reported_delay(error)
-            retry_after = retry_after or reported_delay or 0.0
-            cooldown = _remember_block(hass, entry, owner, retry_after)
-            # The coordinator already pads its reported delay.
-            error.retry_after = (
-                reported_delay
-                if reported_delay and cooldown == retry_after
-                else pad_block_delay(cooldown)
-            )
+            delay = rate_limit.register(retry_after)
+            error.retry_after = pad_block_delay(delay)
+        elif reported_delay is not None:
+            error.retry_after = reported_delay
         raise
     except ConnectionException as error:
         if is_auth_error(error):
@@ -500,10 +443,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> b
             raise ConfigEntryAuthFailed from error
         api = getattr(ariston, "api", None)
         if (retry_after := rate_limit_retry_after(error, api)) is not None:
-            # Expected while the cloud blocks the account: no traceback, and
-            # let the setup retry wait out the block window.
-            cooldown = _remember_block(hass, entry, owner, retry_after)
-            raise _rate_limited(cooldown) from error
+            # Expected while the cloud blocks the account: no traceback,
+            # remember it in the shared escalating back-off and let the
+            # setup retry wait it out.
+            raise _rate_limited(rate_limit.register(retry_after)) from error
         _LOGGER.error("Connection error during setup: %s", error)
         raise ConfigEntryNotReady from error
     except TimeoutError as error:
@@ -513,7 +456,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: AristonConfigEntry) -> b
         _LOGGER.exception("Unexpected error during setup")
         raise
 
-    _rate_limit_blocks(hass).pop(entry.entry_id, None)
+    # No streak reset here: the successful main first refresh already did
+    # it, and a 429 from the bus-errors/energy refresh above must stay
+    # remembered instead of being cleared by the setup succeeding.
     return True
 
 

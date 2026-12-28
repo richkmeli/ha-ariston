@@ -8,7 +8,8 @@
       "cannot_connect": "Impossibile connettersi",
       "invalid_auth": "Autenticazione errata",
       "no_device_found": "Nessun dispositivo trovato nell'account Ariston NET",
-      "unknown": "Errore generico"
+      "unknown": "Errore generico",
+      "rate_limited": "Il cloud Ariston sta limitando le richieste (HTTP 429); riprova più tardi"
     },
     "step": {
       "user": {

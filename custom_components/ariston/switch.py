@@ -68,7 +68,9 @@ class AristonSwitch(AristonEntity, SwitchEntity):
                 lambda: self.entity_description.set_value(self, value),
             )
         else:
-            await self.entity_description.set_value(self, value)
+            await self.coordinator.async_guarded_write(
+                lambda: self.entity_description.set_value(self, value)
+            )
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs) -> None:

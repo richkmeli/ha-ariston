@@ -37,6 +37,7 @@ from .const import (
     RATED_POWER_W,
 )
 from .coordinator import is_auth_error
+from .rate_limit import get_rate_limit_state, rate_limit_retry_after
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +90,23 @@ class AristonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         errors = {}
 
+        # A remembered 429 block for this account is honoured before any
+        # Ariston call: resubmitting the form must not probe the cloud
+        # again while it is rate limiting the account.
+        rate_limit = get_rate_limit_state(
+            self.hass,
+            (
+                user_input[CONF_USERNAME],
+                user_input.get(API_URL_SETTING, ARISTON_API_URL),
+            ),
+        )
+        if rate_limit.remaining() > 0:
+            return self.async_show_form(
+                step_id="user",
+                data_schema=STEP_USER_DATA_SCHEMA,
+                errors={"base": "rate_limited"},
+            )
+
         try:
             self.cloud_username = user_input[CONF_USERNAME]
             self.cloud_password = user_input[CONF_PASSWORD]
@@ -109,7 +127,15 @@ class AristonConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             cloud_devices = await ariston.async_discover()
         except ConnectionException as err:
-            if is_auth_error(err):
+            if (retry_after := rate_limit_retry_after(err)) is not None:
+                rate_limit.register(retry_after)
+                _LOGGER.warning(
+                    "Rate limited by Ariston API (429) during config flow; "
+                    "backing off for %s seconds",
+                    round(rate_limit.last_delay),
+                )
+                errors["base"] = "rate_limited"
+            elif is_auth_error(err):
                 _LOGGER.error("Authentication error during config flow: %s", err)
                 errors["base"] = "invalid_auth"
             else:

@@ -224,6 +224,12 @@ class AristonThermostat(AristonEntity, ClimateEntity):
         return self.device.plant_mode_opt_texts
 
     async def async_set_hvac_mode(self, hvac_mode):
+        """Set new target hvac mode, refused locally during a 429 block."""
+        await self.coordinator.async_guarded_write(
+            lambda: self._async_set_hvac_mode(hvac_mode)
+        )
+
+    async def _async_set_hvac_mode(self, hvac_mode):
         """Set new target hvac mode."""
         if self.device.plant_mode_supported:
             plant_modes = self.device.plant_mode_options
@@ -289,6 +295,12 @@ class AristonThermostat(AristonEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_preset_mode(self, preset_mode):
+        """Set new target preset mode, refused locally during a 429 block."""
+        await self.coordinator.async_guarded_write(
+            lambda: self._async_set_preset_mode(preset_mode)
+        )
+
+    async def _async_set_preset_mode(self, preset_mode):
         """Set new target preset mode."""
         _LOGGER.debug(
             "Setting preset mode to %s for %s",
@@ -328,6 +340,12 @@ class AristonThermostat(AristonEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_temperature(self, **kwargs):
+        """Set new target temperature, refused locally during a 429 block."""
+        await self.coordinator.async_guarded_write(
+            lambda: self._async_set_temperature(**kwargs)
+        )
+
+    async def _async_set_temperature(self, **kwargs):
         """Set new target temperature."""
         if ATTR_TEMPERATURE not in kwargs:
             raise ValueError(f"Missing parameter {ATTR_TEMPERATURE}")

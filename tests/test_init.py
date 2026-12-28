@@ -316,6 +316,11 @@ async def test_create_vacation_service_refreshes_target_device(hass, entry):
     coordinator = MagicMock()
     coordinator.device = target_device
     coordinator.async_request_refresh = AsyncMock()
+
+    async def _guarded_write(write):
+        await write()
+
+    coordinator.async_guarded_write = AsyncMock(side_effect=_guarded_write)
     target_entry = MagicMock()
     target_entry.runtime_data = {COORDINATOR: coordinator}
     hass.config_entries.async_get_entry.return_value = target_entry
